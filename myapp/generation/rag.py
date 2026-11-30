@@ -22,7 +22,9 @@ load_dotenv()  # take environment variables from .env
 
 DEFAULT_MODEL = "llama-3.1-8b-instant"
 UNAVAILABLE = "RAG is not available. Check your credentials (.env file) or account limits."
-PID_PATTERN = re.compile(r"\b[A-Z0-9]{16}\b")
+# Real pids have 16 characters, but the LLM can write a wrong one with another length ("SHOFSN3EJVGC9VXYT", 17), so
+# any code of 12 to 20 capital letters and digits mixed is checked
+PID_PATTERN = re.compile(r"\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{12,20}\b")
 
 
 @dataclass
@@ -112,7 +114,7 @@ Rules:
 - Answer in English, in at most 120 words, with this format:
 **Best choice:** <title> [<PID>] - <one sentence with the reasons, mentioning price and rating>
 **Also consider:** <title> [<PID>] - <short reason>   (one or two lines, optional)
-**Tip:** <one short sentence to help the user decide or refine the search>"""
+**Tip:** <one short sentence to help the user choose between the options or refine the search, for example with a filter>"""
 
     USER_TEMPLATE = """User request: "{query}"
 {constraints}
@@ -129,10 +131,14 @@ Retrieved products ({count}, ordered by our search engine):
         self.min_title_match = min_title_match
 
     def _select_context(self, documents: list) -> list:
-        """Top products without colour variants of the same item (same title and brand)"""
+        """
+        Top products without colour variants of the same item. Variants share brand and title, except for the colour
+        that many titles end with, in brackets: "Running Shoes For Men (Blue)" and "... (Black)" are one product
+        """
         seen, selected = set(), []
         for doc in documents:
-            key = (" ".join(doc.title.lower().split()), (doc.brand or "").lower())
+            base_title = re.sub(r"\s*\([^()]*\)\s*$", "", " ".join(doc.title.lower().split()))
+            key = (base_title, (doc.brand or "").lower())
             if key not in seen:
                 seen.add(key)
                 selected.append(doc)
@@ -194,10 +200,14 @@ Retrieved products ({count}, ordered by our search engine):
         constraints = f"Budget: at most Rs {max_price:.0f}." if max_price is not None else ""
         message = self.USER_TEMPLATE.format(query=user_query, constraints=constraints, count=len(context),
                                             products="\n".join(self._describe(doc) for doc in context))
+        # Reasoning models (such as gpt-oss) spend part of max_tokens thinking before they answer, so the limit must
+        # leave room for that; the 120-word limit of the prompt keeps the visible answer short
+        options = {"temperature": 0.2, "max_tokens": 1024}
+        if "gpt-oss" in self.llm.model:
+            options["reasoning_effort"] = "low"
         try:
             text = self.llm.complete([{"role": "system", "content": self.SYSTEM_PROMPT},
-                                      {"role": "user", "content": message}],
-                                     temperature=0.2, max_tokens=300)
+                                      {"role": "user", "content": message}], **options)
         except Exception as e:
             print(f"Error during RAG generation: {e}")
             return RAGAnswer(UNAVAILABLE, "unavailable", context_pids=[d.pid for d in context])
